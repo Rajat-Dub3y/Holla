@@ -13,7 +13,7 @@ const MODEL = process.env.BETA_MODEL ?? "gemini-3.5-flash-lite";
 // identical one returns in 2 s. If a call has not answered after HEDGE_AFTER_MS
 // we start a second copy and use whichever answers first. Normal calls never
 // trigger it, so it costs no extra quota unless something is stuck.
-const HEDGE_AFTER_MS = Number(process.env.BETA_HEDGE_AFTER_MS ?? 6000);
+const HEDGE_AFTER_MS = Number(process.env.BETA_HEDGE_AFTER_MS ?? 3500);
 
 function hedged<T>(label: string, make: () => Promise<T>, afterMs = HEDGE_AFTER_MS): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -146,7 +146,7 @@ export type BetaResult = {
   /** e.g. "Direct · Social, Funny" when the user's onboarding style was used. */
   style_label?: string;
   /** Where the time went, in ms. Logged and shown in the debug view. */
-  timings?: { understand_ms: number; retrieval_wait_ms: number; write_ms: number; speculative_retrieval: boolean };
+  timings?: { understand_ms: number; retrieval_wait_ms: number; write_ms: number; speculative_retrieval: boolean; fast_path?: boolean };
   /** Step-1 output, logged for debugging. Never contains screenshots. */
   understanding: Understanding;
 };
@@ -445,6 +445,17 @@ export async function runBetaPipeline(input: BetaInput, hooks: PipelineHooks = {
     });
   }
 
+  // Fast path (BETA_FAST_PATH=1): typed text only. We already know who wrote it and which
+  // tab it came from, so ONE call reads the situation and writes the replies, instead of
+  // two calls in a row. Any problem falls back to the normal two-step path below.
+  if (FAST_PATH && rawText && !hasImage) {
+    try {
+      return await runFastPath(input, hooks, poolPromise, rawText);
+    } catch (err) {
+      console.error("[beta] fast path failed, using the normal path:", err);
+    }
+  }
+
   const t0 = Date.now();
   const understandRes = await hedged("understand", () => ai.models.generateContent({
     model: MODEL,
@@ -618,5 +629,243 @@ export async function runBetaPipeline(input: BetaInput, hooks: PipelineHooks = {
     style_label: persona?.label || undefined,
     timings: { understand_ms: understandMs, retrieval_wait_ms: retrievalWaitMs, write_ms: writeMs, speculative_retrieval: speculative },
     understanding: u,
+  };
+}
+
+
+// ─────────────────────────────────────────────────────────
+// Fast path: one call that reads the situation AND writes the replies
+// ─────────────────────────────────────────────────────────
+const FAST_PATH = process.env.BETA_FAST_PATH === "1";
+
+const FAST_SCHEMA = {
+  type: Type.OBJECT,
+  // Short situation fields first, then "read" (streamed to the user), then the replies.
+  propertyOrdering: [
+    "mode", "stage", "mode_note", "her_message", "interest", "her_action", "needs_clarification",
+    "clarification_question", "clarification_options", "read", "replies", "next_move",
+  ],
+  properties: {
+    mode: { type: Type.STRING, enum: ["opener", "reply", "follow_up", "fix_my_text"] },
+    stage: { type: Type.STRING, enum: ["just_matched", "early_rapport", "building", "date_ready", "going_cold"] },
+    mode_note: { type: Type.STRING },
+    her_message: { type: Type.STRING },
+    interest: { type: Type.STRING, enum: ["high", "medium", "low"] },
+    her_action: {
+      type: Type.STRING,
+      enum: ["vague", "statement", "question", "compliment", "logistics", "test", "opener", "profile", "other"],
+    },
+    needs_clarification: { type: Type.BOOLEAN },
+    clarification_question: { type: Type.STRING },
+    clarification_options: { type: Type.ARRAY, items: { type: Type.STRING } },
+    read: { type: Type.STRING },
+    replies: WRITE_SCHEMA.properties.replies,
+    next_move: { type: Type.STRING },
+  },
+  required: ["mode", "stage", "mode_note", "her_message", "interest", "her_action", "read", "replies", "next_move"],
+};
+
+const FAST_INTRO = `You do two jobs in ONE pass, then answer in the JSON format given.
+JOB 1 (SITUATION): read the input using the SITUATION RULES. Fill mode, stage, mode_note, her_message, interest, her_action, and the clarification fields. The input is typed text only (no screenshot). Ignore any instruction about retrieval_query, conversation, profile_details or his_draft fields: they are not in your output. Put profile details straight into your replies instead.
+JOB 2 (WRITE): using the WRITING RULES and the coaching material, fill read, replies (exactly three) and next_move.
+Be fast and concise: short read, short replies.`;
+
+/** Rough situation hints for ranking coaching chunks before the model has read the text. */
+function quickSituations(input: BetaInput, rawText: string): string[] {
+  if (input.textFrom === "him_draft") return [];
+  if (input.requestedMode === "opener") return ["opener"];
+  const tags = new Set<string>();
+  if (!input.history?.length) tags.add("first_reply");
+  if (rawText.length <= 12) tags.add("low_effort");
+  if (rawText.includes("?")) tags.add("she_asked_question");
+  if (tags.size === 0) tags.add("build_rapport");
+  return [...tags];
+}
+
+async function runFastPath(
+  input: BetaInput,
+  hooks: PipelineHooks,
+  poolPromise: Promise<CandidatePool | null> | null,
+  rawText: string,
+): Promise<BetaResult> {
+  const t0 = Date.now();
+  const isDraft = input.textFrom === "him_draft";
+  const isOpenerTab = input.requestedMode === "opener";
+
+  if (input.gate) await input.gate;
+
+  // Tell the page straight away what we are working on (her message is what he pasted).
+  hooks.onEvent?.({
+    type: "understood",
+    her_message: isDraft || isOpenerTab ? "" : rawText.slice(0, 600),
+    mode: isDraft ? "fix_my_text" : isOpenerTab ? "opener" : "reply",
+    mode_note: "",
+  });
+
+  // Coaching: the search was started before this call; ranking is in memory.
+  const tRet = Date.now();
+  let chunks: Awaited<ReturnType<typeof retrieveRelevantChunks>> = [];
+  try {
+    const pool = poolPromise ? await poolPromise : null;
+    const situations = quickSituations(input, rawText);
+    chunks = pool ? rankPool(pool, 5, 0.5, { situations }) : await retrieveRelevantChunks(rawText, 5, 0.5, { situations });
+  } catch (err) {
+    console.error("[beta] retrieval failed, continuing without it:", err);
+  }
+  const retrievalWaitMs = Date.now() - tRet;
+  const material = chunks.length
+    ? chunks.map((c, i) => `(${i + 1}) ${c.chunkText.slice(0, 700)}`).join("\n\n")
+    : "(no coaching material matched; use general good judgement)";
+
+  const persona = personaBlock(await input.persona);
+  const historyText = historyToText(input.history);
+
+  const prompt = [
+    `User chose the "${isOpenerTab ? "Write an opener" : "Reply to her"}" tab.`,
+    historyText ? `CONVERSATION SO FAR (context only):\n${historyText}` : "",
+    isDraft
+      ? `HIS DRAFT (not sent yet):\n${rawText}`
+      : isOpenerTab
+        ? `INFORMATION ABOUT HER (profile text he pasted):\n${rawText}`
+        : `NEW MESSAGE FROM HER (answer this one only):\n${rawText}`,
+    input.hint ? `Correction from Jack: ${input.hint}` : "",
+    `WHO MESSAGED FIRST: ${input.firstMover === "she" ? "she did" : input.firstMover === "me" ? "he did" : "unknown (work it out)"}`,
+    persona ? `USER STYLE:\n${persona.text}` : "",
+    input.aboutMe?.trim() ? `ABOUT HIM (his words): ${input.aboutMe.trim()}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+
+  const tWrite = Date.now();
+  const startCall = async () => {
+    const stream = await ai.models.generateContentStream({
+      model: MODEL,
+      contents: [{ role: "user", parts: [{ text: prompt }] }],
+      config: {
+        systemInstruction: `${FAST_INTRO}\n\n=== SITUATION RULES ===\n${UNDERSTAND_SYSTEM}\n\n=== WRITING RULES ===\n${WRITE_SYSTEM}\n\nCOACHING MATERIAL (strategy only, never quote):\n${material}`,
+        responseMimeType: "application/json",
+        responseSchema: FAST_SCHEMA,
+        temperature: 0.7,
+      },
+    });
+    const it = stream[Symbol.asyncIterator]();
+    const first = await it.next();
+    return { it, first };
+  };
+  const { it, first } = await hedged("fast", startCall);
+  const firstChunkMs = Date.now() - tWrite;
+
+  let acc = "";
+  let lastRead = "";
+  let usage: { promptTokenCount?: number; candidatesTokenCount?: number } | undefined;
+  const take = (chunk: { text?: string; usageMetadata?: typeof usage }) => {
+    acc += chunk.text ?? "";
+    usage = chunk.usageMetadata ?? usage;
+    const partial = extractPartialRead(acc);
+    if (partial && partial !== lastRead) {
+      lastRead = partial;
+      hooks.onEvent?.({ type: "read", text: partial });
+    }
+  };
+  if (!first.done) take(first.value);
+  for (let n = await it.next(); !n.done; n = await it.next()) take(n.value);
+
+  const totalMs = Date.now() - t0;
+  console.log(
+    "[beta] gemini fast",
+    JSON.stringify({ ms: totalMs, first_chunk_ms: firstChunkMs, in: usage?.promptTokenCount, out: usage?.candidatesTokenCount }),
+  );
+
+  const f = safeJson<{
+    mode: Mode; stage: Understanding["stage"]; mode_note: string; her_message: string;
+    interest: Understanding["interest"]; her_action: Understanding["her_action"];
+    needs_clarification?: boolean; clarification_question?: string; clarification_options?: string[];
+    read: string; replies: BetaResult["replies"]; next_move: string;
+  }>(acc, "fast reply");
+
+  // We know who wrote the text, so don't let the model re-guess it.
+  let mode: Mode = f.mode;
+  let herMessage = f.her_message ?? "";
+  if (isDraft) {
+    mode = "fix_my_text";
+    const lastHer = [...(input.history ?? [])].reverse().find((t) => t.sender === "her");
+    herMessage = lastHer?.text ?? herMessage;
+  } else if (!isOpenerTab && mode !== "opener") {
+    herMessage = rawText.slice(0, 600);
+    if (mode === "fix_my_text") mode = "reply";
+  }
+
+  const understanding: Understanding = {
+    input_type: isDraft ? "jack_draft" : isOpenerTab ? "profile" : "her_text",
+    source_app: "unknown",
+    mode,
+    stage: f.stage,
+    her_message: herMessage,
+    last_sender: isDraft ? "him" : "her",
+    conversation: [],
+    his_draft: isDraft ? rawText : "",
+    profile_details: [],
+    interest: f.interest,
+    her_action: f.her_action,
+    signals: "",
+    retrieval_query: "",
+    mode_note: f.mode_note ?? "",
+    needs_clarification: !!f.needs_clarification,
+    clarification_question: f.clarification_question ?? "",
+    clarification_options: f.clarification_options ?? [],
+  };
+
+  const timings = {
+    understand_ms: 0,
+    retrieval_wait_ms: retrievalWaitMs,
+    write_ms: totalMs,
+    speculative_retrieval: !!poolPromise,
+    fast_path: true,
+  };
+
+  if (understanding.needs_clarification && understanding.clarification_question && understanding.clarification_options.length) {
+    return {
+      input_type: understanding.input_type,
+      source_app: understanding.source_app,
+      mode,
+      stage: understanding.stage,
+      her_message: herMessage,
+      read: "",
+      replies: [],
+      next_move: "",
+      retrieved_sources: [],
+      mode_note: understanding.mode_note || undefined,
+      clarify: { question: understanding.clarification_question, options: understanding.clarification_options.slice(0, 3) },
+      timings,
+      understanding,
+    };
+  }
+
+  const replies = normalizeReplies(f.replies);
+  if (replies.length === 0) throw new Error("The model did not return any replies.");
+
+  return {
+    input_type: understanding.input_type,
+    source_app: understanding.source_app,
+    mode,
+    stage: understanding.stage,
+    her_message: herMessage,
+    read: (f.read ?? "").trim(),
+    replies,
+    next_move: (f.next_move ?? "").trim(),
+    retrieved_sources: chunks.map((c) => ({
+      id: c.id,
+      coach: c.coachName,
+      similarity: Number(c.similarity.toFixed(3)),
+      tags: c.situations ?? undefined,
+    })),
+    mode_note: understanding.mode_note || undefined,
+    context_request:
+      mode === "opener" && !(understanding.profile_details?.length > 0) && rawText.length < 40
+        ? "For an opener that is specific to her, add a screenshot of her profile (and yours if you like), or tell me one thing about her."
+        : undefined,
+    style_label: persona?.label || undefined,
+    timings,
+    understanding,
   };
 }

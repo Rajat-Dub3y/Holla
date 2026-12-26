@@ -1,9 +1,10 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { retrieveRelevantChunks, formatChunksForPrompt } from "@/lib/rag/retrieve";
+import { hedged, withTimeout } from "@/lib/gemini-hedge";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GOOGLE_GENERATIVE_AI_API_KEY });
 
-const MODEL = "gemini-3.5-flash-lite";
+const MODEL = process.env.BETA_MODEL ?? "gemini-3.5-flash-lite";
 
 // Structured output schema — forces Gemini to return exactly this shape
 // rather than freeform text we'd have to parse and hope matches.
@@ -116,7 +117,7 @@ export async function analyzeIncomingMessage(params: {
 
   let ragContext = "";
   try {
-    const chunks = await retrieveRelevantChunks(retrievalQuery);
+    const chunks = await withTimeout(retrieveRelevantChunks(retrievalQuery), 1500, []);
     ragContext = formatChunksForPrompt(chunks);
   } catch (err) {
     // RAG retrieval failing (empty rag_chunks table, embedding call error,
@@ -125,7 +126,7 @@ export async function analyzeIncomingMessage(params: {
     console.error("RAG retrieval failed, proceeding without it:", err);
   }
 
-  const response = await ai.models.generateContent({
+  const response = await hedged("analyze", () => ai.models.generateContent({
     model: MODEL,
     contents: [{ role: "user", parts }],
     config: {
@@ -133,7 +134,7 @@ export async function analyzeIncomingMessage(params: {
       responseMimeType: "application/json",
       responseSchema: ANALYZE_RESPONSE_SCHEMA,
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text ?? "{}");
   return parsed as AnalyzeResult;
@@ -161,7 +162,7 @@ export async function getDraftFeedback(params: {
     ? `Communication style: ${persona.communicationStyle ?? "unspecified"}.`
     : "";
 
-  const response = await ai.models.generateContent({
+  const response = await hedged("draft", () => ai.models.generateContent({
     model: MODEL,
     contents: [
       {
@@ -184,7 +185,7 @@ export async function getDraftFeedback(params: {
         required: ["feedback"],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text ?? "{}");
   return parsed as { feedback: string };
@@ -211,7 +212,7 @@ export async function generateEncouragementNote(params: {
     ? `User's coaching tone preference: ${persona.coachingTone ?? "balanced"}.`
     : "";
 
-  const response = await ai.models.generateContent({
+  const response = await hedged("encourage", () => ai.models.generateContent({
     model: MODEL,
     contents: [
       {
@@ -234,7 +235,7 @@ export async function generateEncouragementNote(params: {
         required: ["encouragement"],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text ?? "{}");
   return parsed as { encouragement: string };
@@ -257,7 +258,7 @@ export async function practiceChatTurn(params: {
     .map((m) => `${m.sender === "user" ? "Him" : "Her"}: ${m.content}`)
     .join("\n");
 
-  const response = await ai.models.generateContent({
+  const response = await hedged("practice", () => ai.models.generateContent({
     model: MODEL,
     contents: [
       {
@@ -281,7 +282,7 @@ export async function practiceChatTurn(params: {
         required: ["herReply", "coachFeedback"],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text ?? "{}");
   return parsed as { herReply: string; coachFeedback: string };
@@ -300,7 +301,7 @@ export async function askCoachQuestion(params: {
 
   let ragContext = "";
   try {
-    const chunks = await retrieveRelevantChunks(question);
+    const chunks = await withTimeout(retrieveRelevantChunks(question), 1500, []);
     ragContext = formatChunksForPrompt(chunks);
   } catch (err) {
     console.error("RAG retrieval failed for Q&A, proceeding without it:", err);
@@ -310,7 +311,7 @@ export async function askCoachQuestion(params: {
     ? `User's communication style: ${persona.communicationStyle ?? "unspecified"}.`
     : "";
 
-  const response = await ai.models.generateContent({
+  const response = await hedged("ask", () => ai.models.generateContent({
     model: MODEL,
     contents: [
       {
@@ -329,7 +330,7 @@ export async function askCoachQuestion(params: {
         required: ["answer"],
       },
     },
-  });
+  }));
 
   const parsed = JSON.parse(response.text ?? "{}");
   return parsed as { answer: string };
